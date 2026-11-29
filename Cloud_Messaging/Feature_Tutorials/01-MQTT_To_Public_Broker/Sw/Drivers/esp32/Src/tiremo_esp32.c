@@ -44,6 +44,10 @@
 
 #define TIREMO_ESP32_RESPONSE_BUF_SIZE   (512U)
 #define TIREMO_ESP32_DEFAULT_CMD_TIMEOUT_MS (1000U)
+/** @brief AT+MQTTSUB / AT+MQTTPUB answer "OK" only after the broker's
+ *  SUBACK / PUBACK, a full TLS round trip. 1 s is too short on a slow
+ *  network, so wait up to 5 s. */
+#define TIREMO_ESP32_MQTT_ACK_TIMEOUT_MS    (5000U)
 #define TIREMO_ESP32_STATUS_TIMEOUT_MS      (2000U)
 #define TIREMO_ESP32_SSID_MAX_LEN           (33U)
 #define TIREMO_ESP32_PASSWORD_MAX_LEN       (65U)
@@ -358,7 +362,7 @@ bool TIREMO_ESP32_MqttSubscribe(const char *pTopic, uint8_t qos)
                    pTopic, (unsigned int)qos);
 
     return TIREMO_ESP32_SendCommand(command, "OK",
-                                    TIREMO_ESP32_DEFAULT_CMD_TIMEOUT_MS);
+                                    TIREMO_ESP32_MQTT_ACK_TIMEOUT_MS);
 }
 
 bool TIREMO_ESP32_MqttPublish(const char *pTopic, const char *pPayload,
@@ -376,7 +380,7 @@ bool TIREMO_ESP32_MqttPublish(const char *pTopic, const char *pPayload,
                    pTopic, pPayload, (unsigned int)qos, retain ? 1U : 0U);
 
     return TIREMO_ESP32_SendCommand(command, "OK",
-                                    TIREMO_ESP32_DEFAULT_CMD_TIMEOUT_MS);
+                                    TIREMO_ESP32_MQTT_ACK_TIMEOUT_MS);
 }
 
 bool TIREMO_ESP32_MqttPublishRaw(const char *pTopic, const uint8_t *pPayload,
@@ -662,7 +666,16 @@ static bool prvESP32SendCommandCapture(const char *pCommand,
 
         TIREMO_LOG_DEBUG("ESP32 TX (%lu bytes): ",
                          (unsigned long)strlen(pCommand));
-        prvESP32LogResponse("", pCommand, (uint32_t)strlen(pCommand));
+        if (strncmp(pCommand, "AT+CWJAP=", 9U) == 0)
+        {
+            /* Never dump the WiFi password, even at DEBUG level. */
+            prvESP32LogResponse("", "AT+CWJAP=<credentials hidden>",
+                                (uint32_t)strlen("AT+CWJAP=<credentials hidden>"));
+        }
+        else
+        {
+            prvESP32LogResponse("", pCommand, (uint32_t)strlen(pCommand));
+        }
 
         if (TIREMO_HAL_UART_Transmit(TIREMO_ESP32_UART_PORT,
                                      (const uint8_t *)pCommand,

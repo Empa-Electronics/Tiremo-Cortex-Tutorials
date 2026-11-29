@@ -47,6 +47,10 @@
 #define TIREMO_ESP32_MQTT_RX_SIZE        (8192U)
 #define TIREMO_ESP32_MQTT_PUB_TIMEOUT_MS    (10000U)
 #define TIREMO_ESP32_DEFAULT_CMD_TIMEOUT_MS (1000U)
+/** @brief AT+MQTTSUB / AT+MQTTPUB answer "OK" only after the broker's
+ *  SUBACK / PUBACK, a full TLS round trip. 1 s is too short on a slow
+ *  network, so wait up to 5 s. */
+#define TIREMO_ESP32_MQTT_ACK_TIMEOUT_MS    (5000U)
 #define TIREMO_ESP32_STATUS_TIMEOUT_MS      (2000U)
 #define TIREMO_ESP32_SSID_MAX_LEN           (33U)
 #define TIREMO_ESP32_PASSWORD_MAX_LEN       (65U)
@@ -74,6 +78,9 @@ typedef struct
  *****************************************************************************/
 
 static bool s_initialized = false;
+/* Set around a command whose ERROR answer is expected (AT+MQTTCLEAN=0
+ * with no session open), so it logs at DEBUG instead of WARN. */
+static bool s_errorExpected = false;
 static volatile bool s_rxArmPending = false;
 static TIREMO_ESP32_RxRing_t s_rxRing;
 static uint8_t s_rxByte = 0U;
@@ -505,7 +512,7 @@ bool TIREMO_ESP32_MqttSubscribe(const char *pTopic, uint8_t qos)
                    pTopic, (unsigned int)qos);
 
     return TIREMO_ESP32_SendCommand(command, "OK",
-                                    TIREMO_ESP32_DEFAULT_CMD_TIMEOUT_MS);
+                                    TIREMO_ESP32_MQTT_ACK_TIMEOUT_MS);
 }
 
 bool TIREMO_ESP32_MqttPublish(const char *pTopic, const char *pPayload,
@@ -523,7 +530,7 @@ bool TIREMO_ESP32_MqttPublish(const char *pTopic, const char *pPayload,
                    pTopic, pPayload, (unsigned int)qos, retain ? 1U : 0U);
 
     return TIREMO_ESP32_SendCommand(command, "OK",
-                                    TIREMO_ESP32_DEFAULT_CMD_TIMEOUT_MS);
+                                    TIREMO_ESP32_MQTT_ACK_TIMEOUT_MS);
 }
 
 bool TIREMO_ESP32_MqttPublishRaw(const char *pTopic, const uint8_t *pPayload,
@@ -659,17 +666,22 @@ bool TIREMO_ESP32_MqttWaitMessage(char *pTopicOut, uint32_t topicOutSize,
 bool TIREMO_ESP32_MqttDisconnect(void)
 {
     char response[128];
+    bool ok;
 
     s_mqttRxLen = 0U;
     s_mqttRx[0] = '\0';
 
-    if (TIREMO_ESP32_SendCommandCapture("AT+MQTTCLEAN=0\r\n", "OK",
-                                        TIREMO_ESP32_DEFAULT_CMD_TIMEOUT_MS,
-                                        response, sizeof(response)))
+    /* Not connected: the module answers ERROR. That is success here, so
+     * it is logged at DEBUG instead of as a WARN. */
+    s_errorExpected = true;
+    ok = TIREMO_ESP32_SendCommandCapture("AT+MQTTCLEAN=0\r\n", "OK",
+                                         TIREMO_ESP32_DEFAULT_CMD_TIMEOUT_MS,
+                                         response, sizeof(response));
+    s_errorExpected = false;
+    if (ok)
     {
         return true;
     }
-    /* Not connected: the module answers ERROR. That is success here. */
     return (strstr(response, "ERROR") != NULL);
 }
 
@@ -1021,7 +1033,16 @@ static bool prvESP32SendCommandCapture(const char *pCommand,
 
         TIREMO_LOG_DEBUG("ESP32 TX (%lu bytes): ",
                          (unsigned long)strlen(pCommand));
-        prvESP32LogResponse("", pCommand, (uint32_t)strlen(pCommand));
+        if (strncmp(pCommand, "AT+CWJAP=", 9U) == 0)
+        {
+            /* Never dump the WiFi password, even at DEBUG level. */
+            prvESP32LogResponse("", "AT+CWJAP=<credentials hidden>",
+                                (uint32_t)strlen("AT+CWJAP=<credentials hidden>"));
+        }
+        else
+        {
+            prvESP32LogResponse("", pCommand, (uint32_t)strlen(pCommand));
+        }
 
         if (TIREMO_HAL_UART_Transmit(TIREMO_ESP32_UART_PORT,
                                      (const uint8_t *)pCommand,
@@ -1073,8 +1094,16 @@ static bool prvESP32SendCommandCapture(const char *pCommand,
     }
     else if (errored)
     {
-        TIREMO_LOG_WARN("ESP32 RX: \"%s\" rejected with ERROR after %lu bytes",
-                        pExpected, (unsigned long)length);
+        if (s_errorExpected)
+        {
+            TIREMO_LOG_DEBUG("ESP32 RX: \"%s\" answered ERROR (expected) after %lu bytes",
+                             pExpected, (unsigned long)length);
+        }
+        else
+        {
+            TIREMO_LOG_WARN("ESP32 RX: \"%s\" rejected with ERROR after %lu bytes",
+                            pExpected, (unsigned long)length);
+        }
         prvESP32LogResponse("", response, length);
     }
     else
